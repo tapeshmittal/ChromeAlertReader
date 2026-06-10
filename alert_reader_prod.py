@@ -618,11 +618,12 @@ _DOM_ALERT_INJECTION_JS = r"""
     }, 5000);
     // Periodic full-row scan: the SAFETY NET. Catches anything the
     // MutationObserver misses (in-place updates, batched re-renders,
-    // burst-summary mutations of existing rows). 1s cadence = at most
-    // ~1s extra latency on any "missed" alert.
+    // burst-summary mutations of existing rows). 250ms cadence trades
+    // 4x more CPU on the scan (still negligible - few tables, few rows
+    // each) for ~750ms shorter tail latency on missed alerts.
     setInterval(() => {
         if (document.body || document.documentElement) fullScanAllTables();
-    }, 1000);
+    }, 250);
 })();
 """
 
