@@ -1,0 +1,28 @@
+# Secrets - per-user config with session hash + userId. Each user has
+# their own copy; never committed.
+config_local.py
+
+# Chrome's persistent profile - cookies, localStorage, IndexedDB, cache.
+# Contains logged-in session state. Never share.
+profile/
+
+# Captured alert data - your personal trading data.
+alerts_*.jsonl
+
+# Diagnostic / debug output - may include URLs with session hash.
+diagnostic.log
+diagnostic_*.log
+traffic.log
+
+# Python bytecode + cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+
+# Common editor / OS noise
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
