@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
+import urllib.request
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -105,6 +107,14 @@ WIDGET = "Momo"
 # summary. Everything is saved to JSONL regardless.
 HISTORICAL_PREVIEW_COUNT = 10
 
+# Local watcher server (running in WSL) that tracks tickers to watch.
+# A POST is fired here for every real-time DOM alert except "Running Up
+# Alerts". Dedup happens server-side, so it's safe to fire repeatedly for
+# the same ticker.
+WATCHER_ADD_URL = "http://localhost:8787/add/{ticker}"
+WATCHER_SKIP_PANELS = {"Running Up Alerts"}
+WATCHER_REQUEST_TIMEOUT_SEC = 1
+
 PROFILE_DIR = Path(__file__).parent / "profile"
 
 TODAY = datetime.now().strftime("%Y-%m-%d")
@@ -113,8 +123,18 @@ ALERTS_JSONL = Path(__file__).parent / f"alerts_{TODAY}.jsonl"
 # Diagnostic file - everything that gets _log()'d is also written here for
 # later analysis. A new file is created per script run, timestamped so the
 # newest run sorts last in directory listings. Safe to delete any time.
+# If a run's log grows past DIAGNOSTIC_LOG_MAX_BYTES, it rolls over to a new
+# file timestamped at the time of rollover.
 _RUN_STARTED_AT = datetime.now().strftime("%Y-%m-%d_%H%M%S")
-DIAGNOSTIC_LOG = Path(__file__).parent / f"diagnostic_{_RUN_STARTED_AT}.log"
+DIAGNOSTIC_LOG_MAX_BYTES = 1 * 1024 * 1024  # 1 MB
+
+
+def _diagnostic_log_path() -> Path:
+    ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+    return Path(__file__).parent / f"diagnostic_{ts}.log"
+
+
+DIAGNOSTIC_LOG = _diagnostic_log_path()
 
 # ============================================================
 
@@ -136,9 +156,13 @@ _diag_fh = DIAGNOSTIC_LOG.open("a", buffering=1, encoding="utf-8")
 
 
 def _log(msg: str) -> None:
+    global _diag_fh
     line = f"[{_now_str()}] {msg}"
     print(line, flush=True)
     try:
+        if _diag_fh.tell() >= DIAGNOSTIC_LOG_MAX_BYTES:
+            _diag_fh.close()
+            _diag_fh = _diagnostic_log_path().open("a", buffering=1, encoding="utf-8")
         _diag_fh.write(line + "\n")
     except Exception:
         pass
@@ -416,12 +440,30 @@ def _on_console(msg) -> None:
         _persist_dom_alert(text)
 
 
+def _notify_watcher(ticker: str) -> None:
+    """Fire-and-forget POST to the local WSL watcher server to add a ticker."""
+    url = WATCHER_ADD_URL.format(ticker=ticker)
+
+    def _send():
+        try:
+            req = urllib.request.Request(url, method="POST")
+            urllib.request.urlopen(req, timeout=WATCHER_REQUEST_TIMEOUT_SEC).close()
+            _log(f"[WATCHER] POST {url} -> ok")
+        except Exception as e:
+            _log(f"[WATCHER] POST {url} -> failed: {e}")
+
+    threading.Thread(target=_send, daemon=True).start()
+
+
 def _persist_dom_alert(text: str) -> None:
     """Persist a DOM-observed alert row to alerts_YYYY-MM-DD.jsonl.
 
-    The payload after the prefix is either a JSON object `{panel: str, cells: [...]}`
+    The payload after the prefix is either a JSON object `{panel: str, cells: [...], initial: bool}`
     (when a row was captured) or a JSON-decodable string for status lines like
     `observer attached panel=...`. We persist actual rows only.
+
+    For real-time rows (initial=False), notify the local watcher server with
+    the ticker - unless the alert is from the "Running Up Alerts" panel.
     """
     payload = text[len(_DOMALERT_PREFIX):].strip()
     if not payload.startswith("{"):
@@ -446,6 +488,12 @@ def _persist_dom_alert(text: str) -> None:
             _jsonl_fh.write(json.dumps(record, separators=(",", ":")) + "\n")
     except Exception:
         pass
+
+    if not parsed.get("initial", False):
+        strategy = cells[-1] if len(cells) >= 2 else ""
+        ticker = cells[1] if len(cells) >= 2 else ""
+        if ticker and strategy not in WATCHER_SKIP_PANELS:
+            _notify_watcher(ticker)
 
 
 # JavaScript injected into every page/document before any other script runs.
@@ -499,7 +547,7 @@ _DOM_ALERT_INJECTION_JS = r"""
         return "";
     }
 
-    function processRow(table, panelTitle, node) {
+    function processRow(table, panelTitle, node, initial) {
         if (!node || node.nodeType !== 1) return;
         if (node.tagName !== "TR") return;
         try {
@@ -513,12 +561,12 @@ _DOM_ALERT_INJECTION_JS = r"""
             const fp = cells.join("|");
             if (SEEN.has(fp)) return;
             SEEN.add(fp);
-            const payload = { panel: panelTitle, cells: cells };
+            const payload = { panel: panelTitle, cells: cells, initial: !!initial };
             console.log(PREFIX + " " + JSON.stringify(payload));
         } catch (e) {}
     }
 
-    function scanTableRows(table) {
+    function scanTableRows(table, initial) {
         // Walk every currently-rendered row and emit any we haven't seen.
         // Re-resolve the panel title each pass so 5-minute-window rollovers
         // (e.g. "Top Gainers: 08:20-08:25" -> "08:25-08:30") get picked up.
@@ -526,7 +574,7 @@ _DOM_ALERT_INJECTION_JS = r"""
         table.__alertPanelTitle = panelTitle;
         const tbody = table.querySelector("tbody") || table;
         const rows = tbody.querySelectorAll("tr");
-        for (const node of rows) processRow(table, panelTitle, node);
+        for (const node of rows) processRow(table, panelTitle, node, initial);
     }
 
     function attachToTable(table) {
@@ -546,14 +594,15 @@ _DOM_ALERT_INJECTION_JS = r"""
             const panelTitle = findPanelTitle(table);
             table.__alertPanelTitle = panelTitle;
             for (const m of mutations) {
-                for (const node of m.addedNodes) processRow(table, panelTitle, node);
+                for (const node of m.addedNodes) processRow(table, panelTitle, node, false);
             }
         });
         obs.observe(tbody, { childList: true, subtree: true });
         console.log(PREFIX + " observer attached  panel=" + JSON.stringify(table.__alertPanelTitle));
         // Immediately scan existing rows so we don't miss anything that was
-        // already in the table before we attached.
-        scanTableRows(table);
+        // already in the table before we attached. These are historical/
+        // backfill rows, not real-time alerts.
+        scanTableRows(table, true);
     }
 
     function debugDumpTables() {
@@ -588,7 +637,7 @@ _DOM_ALERT_INJECTION_JS = r"""
 
     function fullScanAllTables() {
         for (const t of document.querySelectorAll("table")) {
-            if (t.__alertObserved) scanTableRows(t);
+            if (t.__alertObserved) scanTableRows(t, false);
         }
     }
 
